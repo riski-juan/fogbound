@@ -1,286 +1,339 @@
-// Boot and the one loop: click-to-walk keeper, hotspot interaction, inventory
-// combination, dialogue with typewriter text, the ship timer, save/continue,
-// pause, four endings. ?shot=start|play|end stages a scene for screenshots.
-import { BEST_KEY, FIELD, ITEMS, SAVE_KEY, WALK_SPEED } from './config.js';
-import { ROOMS, createState, deserialize, interact, introDialogue, radioChoice, serialize, tickShip } from './state.js';
-import { SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, choiceRect, createRenderer, inventoryRect, titleOptionRect } from './render.js';
-import { createInput, inRect } from './input.js';
-import { playCue, toggleMute } from './sound.js';
-import { stageShot } from './shots.js';
+// Fogbound — the game loop and the DOM around the canvas.
+// The canvas paints the night; this module runs it: walking, the ship's
+// clock, clicks, keys, the dialogue box, the inventory strip, the title
+// screen and the endings. It owns no game rules — those live in world.js.
 
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const state = createState();
-const renderer = createRenderer(canvas);
-const keeper = { x: 640, y: 540, facing: 1, walking: false, walkPhase: 0, target: null, pending: null };
-const ui = { hoverId: null, hoverLabel: null, mx: 640, my: 360, toast: null, toastUntil: 0, dialogueChars: 0, hasSave: false, endingsSeen: [] };
+import { ENDINGS, ITEMS, LINES, ROOMS, VIEW, WALK_SPEED } from './config.js';
+import { drawScene } from './render.js';
+import { attachInput, isWalkKey, trackHeldKeys, walkDirection } from './input.js';
+import { chime, flare, horn, isMuted, pickup, setMuted, staticHiss, thunk, tick } from './sound.js';
+import {
+  currentLine,
+  endingFor,
+  newNight,
+  nightSummary,
+  say,
+  tickShip,
+} from './state.js';
+import { afterDialogue, arriveAt, clickableAt, hotspotCenter, travel } from './world.js';
+import { shotFromUrl, stageShot } from './shots.js';
 
-function announce(msg) { status.textContent = msg; }
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const hudRoom = document.getElementById('room-name');
+const hudHint = document.getElementById('hint');
+const shipFill = document.getElementById('ship-fill');
+const shipPct = document.getElementById('ship-pct');
+const dialogueBox = document.getElementById('dialogue');
+const dialogueSpeaker = document.getElementById('speaker');
+const dialogueText = document.getElementById('dialogue-text');
+const invSlots = document.getElementById('inv-slots');
+const titleScreen = document.getElementById('title');
+const beginButton = document.getElementById('begin-btn');
+const endingScreen = document.getElementById('ending');
+const endingTitle = document.getElementById('ending-title');
+const endingBody = document.getElementById('ending-body');
+const endingStats = document.getElementById('ending-stats');
+const pausedOverlay = document.getElementById('paused');
+const statusLine = document.getElementById('status');
 
-function loadMeta() {
-  try {
-    ui.hasSave = !!window.localStorage.getItem(SAVE_KEY);
-    ui.endingsSeen = JSON.parse(window.localStorage.getItem(BEST_KEY) || '[]');
-  } catch { ui.hasSave = false; ui.endingsSeen = []; }
-}
+let state = newNight();
+let lastTime = 0;
+let keyDir = 0;
+let lastShipShown = -1;
+let lastRoomShown = '';
 
-function saveGame() {
-  try { window.localStorage.setItem(SAVE_KEY, serialize(state)); ui.hasSave = true; toast('Saved.'); } catch { toast('Saving is unavailable here.'); }
-}
-
-function recordEnding(id) {
-  if (!ui.endingsSeen.includes(id)) {
-    ui.endingsSeen.push(id);
-    try { window.localStorage.setItem(BEST_KEY, JSON.stringify(ui.endingsSeen)); } catch { /* private mode */ }
+function buildInventoryDom() {
+  invSlots.innerHTML = '';
+  for (let i = 0; i < 8; i += 1) {
+    const slot = document.createElement('button');
+    slot.className = 'slot';
+    slot.type = 'button';
+    slot.addEventListener('click', () => {
+      const id = slot.dataset.item;
+      if (!id || state.dialogue || state.title || state.ending) return;
+      state.selected = state.selected === id ? null : id;
+      tick();
+      syncInventory();
+    });
+    invSlots.appendChild(slot);
   }
-  try { window.localStorage.removeItem(SAVE_KEY); ui.hasSave = false; } catch { /* ignore */ }
 }
 
-function toast(msg) { ui.toast = msg; ui.toastUntil = performance.now() + 2600; }
-
-function startNew() {
-  const fresh = createState();
-  Object.assign(state, fresh);
-  keeper.x = ROOMS.dock.start.x; keeper.y = ROOMS.dock.start.y; keeper.target = null; keeper.pending = null;
-  introDialogue(state);
-  ui.dialogueChars = 0;
-  announce('Fogbound. A ship is coming through the fog. Light the lamp.');
-}
-
-function continueGame() {
-  try {
-    const text = window.localStorage.getItem(SAVE_KEY);
-    if (text && deserialize(state, text)) {
-      const s = ROOMS[state.room].start;
-      keeper.x = s.x; keeper.y = s.y; keeper.target = null; keeper.pending = null;
-      state.dialogue = null; state.ending = null;
-      toast('Welcome back, keeper.');
-      return true;
+function syncInventory() {
+  const slots = invSlots.children;
+  for (let i = 0; i < slots.length; i += 1) {
+    const slot = slots[i];
+    const id = state.inventory[i];
+    if (id) {
+      slot.dataset.item = id;
+      slot.textContent = ITEMS[id].glyph;
+      slot.title = `${ITEMS[id].name} — ${ITEMS[id].blurb}`;
+      slot.classList.toggle('selected', state.selected === id);
+      slot.classList.remove('empty');
+    } else {
+      delete slot.dataset.item;
+      slot.textContent = '';
+      slot.title = '';
+      slot.classList.remove('selected');
+      slot.classList.add('empty');
     }
-  } catch { /* fall through */ }
-  return false;
+  }
 }
 
-function goToRoom(roomId) {
-  state.room = roomId;
-  const s = ROOMS[roomId].start;
-  keeper.x = s.x; keeper.y = s.y; keeper.target = null; keeper.pending = null; keeper.walking = false;
-  playCue('click');
-  announce(ROOMS[roomId].name);
-}
-
-function hotspotAt(x, y) {
+function syncHud() {
   const room = ROOMS[state.room];
-  for (let i = room.hotspots.length - 1; i >= 0; i -= 1) {
-    if (inRect(x, y, room.hotspots[i].rect)) return room.hotspots[i];
+  if (lastRoomShown !== state.room) {
+    lastRoomShown = state.room;
+    hudRoom.textContent = room.name;
+    hudHint.textContent = room.hint;
   }
-  return null;
+  const pct = Math.floor(state.ship);
+  if (pct !== lastShipShown) {
+    lastShipShown = pct;
+    shipFill.style.width = `${pct}%`;
+    shipPct.textContent = `${pct}%`;
+  }
 }
 
-function inventoryAt(x, y) {
-  for (let i = 0; i < state.inventory.length; i += 1) {
-    if (inRect(x, y, inventoryRect(i))) return state.inventory[i];
-  }
-  return null;
-}
-
-function doInteract(hotspot) {
-  const useItem = state.selected;
-  if (hotspot.exit) {
-    if (hotspot.id === 'cottage' && !state.flags.cottageOpen) {
-      const cue = interact(state, hotspot.id, useItem);
-      if (cue) playCue(cue);
-      ui.dialogueChars = 0;
-      if (state.flags.cottageOpen && useItem) state.selected = null;
-      return;
-    }
-    goToRoom(hotspot.exit);
+function syncDialogue() {
+  if (!state.dialogue) {
+    dialogueBox.classList.add('hidden');
     return;
   }
-  const cue = interact(state, hotspot.id, useItem);
-  if (cue === 'exit') { goToRoom('cottage'); return; }
-  if (cue) playCue(cue);
-  if (useItem && state.dialogue) state.selected = null;
-  ui.dialogueChars = 0;
-  if (state.ending) { recordEnding(state.ending.id); playCue('ending'); }
+  dialogueBox.classList.remove('hidden');
+  dialogueSpeaker.textContent = state.dialogue.speaker;
+  dialogueText.textContent = currentLine(state) || '';
 }
 
-function handleClick(click, screenRef) {
-  const { x, y, button } = click;
+function showEnding(id) {
+  const end = ENDINGS[id];
+  endingTitle.textContent = end.title;
+  endingBody.textContent = end.body;
+  endingStats.textContent = nightSummary(state);
+  endingScreen.classList.remove('hidden');
+  statusLine.textContent = `ending:${id}`;
+}
 
-  if (screenRef.value === SCREEN_TITLE) {
-    const options = ui.hasSave ? ['new', 'continue'] : ['new'];
-    for (let i = 0; i < options.length; i += 1) {
-      if (inRect(x, y, titleOptionRect(i))) {
-        playCue('click');
-        if (options[i] === 'continue' && continueGame()) screenRef.value = SCREEN_PLAY;
-        else { startNew(); screenRef.value = SCREEN_PLAY; }
+function hideEnding() {
+  endingScreen.classList.add('hidden');
+}
+
+function beginNight() {
+  state.title = false;
+  state.started = true;
+  titleScreen.classList.add('hidden');
+  say(state, LINES.intro);
+  horn();
+  statusLine.textContent = 'playing';
+}
+
+function restartNight() {
+  state = newNight();
+  hideEnding();
+  buildInventoryDom();
+  syncInventory();
+  beginNight();
+}
+
+function walkTo(x) {
+  state.walkTarget = Math.max(40, Math.min(VIEW.width - 40, x));
+  state.pendingUse = null;
+  state.pendingLook = null;
+  state.pendingExit = null;
+}
+
+function walkToSpot(spot, pending) {
+  const center = hotspotCenter(spot);
+  state.walkTarget = Math.max(40, Math.min(VIEW.width - 40, center.x));
+  state.pendingUse = pending?.use || null;
+  state.pendingLook = pending?.look || null;
+  state.pendingExit = pending?.exit || null;
+}
+
+function onSceneClick(x, y) {
+  if (state.title || state.ending || state.paused) return;
+  if (state.dialogue) {
+    afterDialogue(state);
+    if (state.ending) showEnding(state.ending);
+    return;
+  }
+  const spot = clickableAt(state, x, y);
+  const invBefore = state.inventory.length;
+  const flagsBefore = JSON.stringify(state.flags);
+  tick();
+  if (!spot) {
+    walkTo(x);
+    return;
+  }
+  if (spot.exit) {
+    walkToSpot(spot, { exit: spot });
+    return;
+  }
+  if (state.selected) {
+    walkToSpot(spot, { use: { item: state.selected, hotspot: spot.id } });
+    return;
+  }
+  walkToSpot(spot, { look: spot.id });
+  void invBefore;
+  void flagsBefore;
+}
+
+function onSceneKey(key) {
+  if (key === 'p' || key === 'P') {
+    if (state.title || state.ending) return;
+    state.paused = !state.paused;
+    pausedOverlay.classList.toggle('hidden', !state.paused);
+    return;
+  }
+  if (key === 'm' || key === 'M') {
+    setMuted(!isMuted());
+    return;
+  }
+  if (key === 'Escape') {
+    state.selected = null;
+    syncInventory();
+    return;
+  }
+  if (key === 'Enter') {
+    if (state.title) {
+      beginNight();
+      return;
+    }
+    if (state.ending) {
+      restartNight();
+      return;
+    }
+    if (state.dialogue) {
+      onSceneClick(0, 0);
+    }
+  }
+}
+
+function update(dt) {
+  if (state.paused || state.title || state.ending) return;
+  state.elapsed += dt;
+  tickShip(state, dt);
+  // Continuous walking from held keys overrides a click target.
+  if (keyDir !== 0) {
+    state.walkTarget = null;
+    state.keeperX += keyDir * WALK_SPEED * dt;
+    state.keeperX = Math.max(30, Math.min(VIEW.width - 30, state.keeperX));
+    state.facing = keyDir;
+    state.walking = true;
+  } else if (state.walkTarget !== null) {
+    const dx = state.walkTarget - state.keeperX;
+    const step = WALK_SPEED * dt;
+    state.facing = dx >= 0 ? 1 : -1;
+    if (Math.abs(dx) <= step) {
+      state.keeperX = state.walkTarget;
+      state.walkTarget = null;
+      state.walking = false;
+      resolveArrival();
+    } else {
+      state.keeperX += Math.sign(dx) * step;
+      state.walking = true;
+    }
+  } else {
+    state.walking = false;
+  }
+  if (!state.ending && !state.dialogue) {
+    const end = endingFor(state);
+    if (end) {
+      state.ending = end;
+      showEnding(end);
+    }
+  }
+}
+
+function resolveArrival() {
+  const flagsBefore = JSON.stringify(state.flags);
+  const invBefore = state.inventory.length;
+  if (state.pendingExit) {
+    const exit = state.pendingExit;
+    state.pendingExit = null;
+    travel(state, exit);
+  } else if (state.pendingUse) {
+    const { hotspot } = state.pendingUse;
+    state.pendingUse = null;
+    arriveAt(state, hotspot);
+  } else if (state.pendingLook) {
+    const spot = state.pendingLook;
+    state.pendingLook = null;
+    arriveAt(state, spot);
+  }
+  if (JSON.stringify(state.flags) !== flagsBefore) chime();
+  else if (state.inventory.length > invBefore) pickup();
+  else if (state.dialogue && state.dialogue.lines[state.dialogue.index]?.[0] === 'Radio') staticHiss();
+  if (state.flags.lampLit && !state._flared) {
+    state._flared = true;
+    flare();
+  }
+  if (state.ending) showEnding(state.ending);
+}
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastTime) / 1000 || 0);
+  lastTime = now;
+  update(dt);
+  drawScene(ctx, state, now / 1000);
+  syncHud();
+  syncInventory();
+  syncDialogue();
+  if (!window.__shotReady && state.started) window.__shotReady = true;
+  requestAnimationFrame(frame);
+}
+
+function boot() {
+  buildInventoryDom();
+  syncInventory();
+  attachInput(canvas, {
+    onPoint: onSceneClick,
+    onMove: (x, y) => {
+      if (state.dialogue || state.title || state.ending) {
+        state.hover = null;
+        canvas.style.cursor = 'default';
         return;
       }
-    }
-    return;
-  }
-
-  if (screenRef.value === SCREEN_OVER) {
-    startNew(); screenRef.value = SCREEN_PLAY; return;
-  }
-  if (screenRef.value === SCREEN_PAUSED) return;
-
-  if (button === 2) { state.selected = null; return; }
-
-  // Dialogue advance / choices
-  if (state.dialogue) {
-    const d = state.dialogue;
-    const line = d.lines[d.index];
-    if (ui.dialogueChars < line.text.length) { ui.dialogueChars = line.text.length; return; }
-    if (d.choices && d.index === d.lines.length - 1) {
-      for (let i = 0; i < d.choices.length; i += 1) {
-        if (inRect(x, y, choiceRect(i))) {
-          const topic = d.choices[i].id;
-          state.dialogue = null;
-          radioChoice(state, topic);
-          ui.dialogueChars = 0;
-          playCue('radio');
-          return;
-        }
+      const spot = clickableAt(state, x, y);
+      state.hover = spot ? spot.id : null;
+      canvas.style.cursor = spot ? 'pointer' : 'default';
+      if (spot) {
+        statusLine.textContent = spot.exit ? spot.label : `${spot.label} — ${spot.verb}`;
       }
-      return;
+    },
+    onLeave: () => {
+      state.hover = null;
+    },
+    onKey: (key) => {
+      if (isWalkKey(key)) return; // held-key tracking owns these
+      onSceneKey(key);
+    },
+  });
+  trackHeldKeys((dir) => {
+    keyDir = dir;
+    if (dir !== 0) {
+      state.walkTarget = null;
+      state.pendingUse = null;
+      state.pendingLook = null;
+      state.pendingExit = null;
     }
-    d.index += 1;
-    ui.dialogueChars = 0;
-    if (d.index >= d.lines.length) state.dialogue = null;
-    return;
-  }
-
-  // Inventory selection
-  const item = inventoryAt(x, y);
-  if (item) {
-    if (state.selected === item) {
-      state.dialogue = { lines: [{ who: ITEMS[item].name, text: ITEMS[item].blurb }], index: 0, choices: null };
-      ui.dialogueChars = 0;
-    } else {
-      state.selected = item;
-      playCue('click');
-    }
-    return;
-  }
-
-  // Hotspot: walk there first, then interact
-  const hotspot = hotspotAt(x, y);
-  if (hotspot) {
-    keeper.target = { x: hotspot.stand.x, y: hotspot.stand.y };
-    keeper.pending = hotspot;
-    return;
-  }
-
-  // Plain walk (clamped to the room's walk band)
-  const room = ROOMS[state.room];
-  if (y > 60 && y < 636) {
-    keeper.target = { x: Math.min(Math.max(x, 40), FIELD.width - 40), y: Math.min(Math.max(y, room.walk.yMin), room.walk.yMax) };
-    keeper.pending = null;
-  }
-}
-
-function updateKeeper(dt) {
-  if (!keeper.target) { keeper.walking = false; return; }
-  const dx = keeper.target.x - keeper.x;
-  const dy = keeper.target.y - keeper.y;
-  const dist = Math.hypot(dx, dy);
-  if (dist < 6) {
-    keeper.x = keeper.target.x; keeper.y = keeper.target.y;
-    keeper.target = null; keeper.walking = false;
-    if (keeper.pending) { const h = keeper.pending; keeper.pending = null; doInteract(h); }
-    return;
-  }
-  keeper.walking = true;
-  keeper.facing = dx >= 0 ? 1 : -1;
-  keeper.walkPhase += dt * 9;
-  const step = Math.min(dist, WALK_SPEED * dt);
-  keeper.x += (dx / dist) * step;
-  keeper.y += (dy / dist) * step;
-}
-
-function runShot(name) {
-  const scene = stageShot(name, state, keeper);
-  ui.dialogueChars = scene.dialogueChars;
-  loadMeta();
-  let painted = 0;
-  function paint() {
-    renderer.draw(state, keeper, scene.screen, ui, 12.5);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas, renderer.view);
-  const screenRef = { value: SCREEN_TITLE };
-  loadMeta();
-  let last = performance.now();
-  let hornAt = 45;
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    const dt = Math.min((now - last) / 1000, 0.1);
-    last = now;
-    const t = now / 1000;
-
-    for (const code of input.takeKeys()) {
-      if (code === 'KeyM') toast(toggleMute() ? 'Sound off.' : 'Sound on.');
-      if (code === 'KeyP' && (screenRef.value === SCREEN_PLAY || screenRef.value === SCREEN_PAUSED)) {
-        screenRef.value = screenRef.value === SCREEN_PLAY ? SCREEN_PAUSED : SCREEN_PLAY;
-      }
-      if (code === 'KeyS' && screenRef.value !== SCREEN_TITLE) saveGame();
-      if (code === 'Escape' && screenRef.value === SCREEN_PAUSED) { screenRef.value = SCREEN_TITLE; loadMeta(); }
-      if (code === 'Enter' && screenRef.value === SCREEN_OVER) { startNew(); screenRef.value = SCREEN_PLAY; }
-    }
-
-    for (const click of input.takeClicks()) handleClick(click, screenRef);
-
-    ui.mx = input.mouse.x; ui.my = input.mouse.y;
-    if (screenRef.value === SCREEN_PLAY && !state.dialogue) {
-      const h = hotspotAt(ui.mx, ui.my);
-      ui.hoverId = h ? h.id : null;
-      const item = inventoryAt(ui.mx, ui.my);
-      ui.hoverLabel = item ? ITEMS[item].name : h ? (state.selected ? `${ITEMS[state.selected].name} → ${h.name}` : h.name) : null;
-    } else { ui.hoverId = null; ui.hoverLabel = null; }
-
-    if (screenRef.value === SCREEN_PLAY) {
-      // Arrow keys / WASD walk: steer the keeper directly, cancelling any
-      // pending click-to-walk hotspot interaction.
-      if (!state.dialogue) {
-        const dx = (input.isDown('ArrowRight') || input.isDown('KeyD') ? 1 : 0) - (input.isDown('ArrowLeft') || input.isDown('KeyA') ? 1 : 0);
-        const dy = (input.isDown('ArrowDown') ? 1 : 0) - (input.isDown('ArrowUp') || input.isDown('KeyW') ? 1 : 0);
-        // Note: S stays Save (see the key handler above), so down is ArrowDown only.
-        if (dx !== 0 || dy !== 0) {
-          const room = ROOMS[state.room];
-          keeper.target = {
-            x: Math.min(Math.max(keeper.x + dx * 140, 40), FIELD.width - 40),
-            y: Math.min(Math.max(keeper.y + dy * 90, room.walk.yMin), room.walk.yMax),
-          };
-          keeper.pending = null;
-        }
-      }
-      updateKeeper(dt);
-      if (state.dialogue) {
-        const line = state.dialogue.lines[state.dialogue.index];
-        if (ui.dialogueChars < line.text.length) ui.dialogueChars = Math.min(line.text.length, ui.dialogueChars + dt * 55);
-      }
-      const wrecked = tickShip(state, dt);
-      if (wrecked) { recordEnding('D'); playCue('horn'); }
-      if (state.ending) screenRef.value = SCREEN_OVER;
-      if (state.elapsed > hornAt && !state.ending) { playCue('horn'); hornAt += 75; }
-    }
-
-    if (ui.toast && now > ui.toastUntil) ui.toast = null;
-    renderer.draw(state, keeper, screenRef.value, ui, t);
+  });
+  beginButton.addEventListener('click', beginNight);
+  endingScreen.addEventListener('click', () => {
+    if (state.ending) restartNight();
+  });
+  dialogueBox.addEventListener('click', () => {
+    if (state.dialogue) onSceneClick(0, 0);
+  });
+  const shot = shotFromUrl();
+  if (shot) {
+    state.title = false;
+    stageShot(state, shot);
+    titleScreen.classList.add('hidden');
+    if (shot === 'end') showEnding('a');
   }
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+boot();
