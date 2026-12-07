@@ -1,6 +1,12 @@
 # Fogbound
 
+[![make.fun](https://make.fun/badge/best-point-and-click-game-20261206-2000.svg)](https://make.fun/bounty/best-point-and-click-game-20261206-2000)
+[![rank](https://make.fun/badge/best-point-and-click-game-20261206-2000/riski-juan/fogbound/rank.svg)](https://make.fun/bounty/best-point-and-click-game-20261206-2000)
+[![reward](https://make.fun/badge/best-point-and-click-game-20261206-2000/riski-juan/fogbound/reward.svg)](https://make.fun/bounty/best-point-and-click-game-20261206-2000)
+
 A point-and-click adventure game. Explore four atmospheric rooms, solve a chained inventory puzzle, tune the radio for story dialogue, and reach one of four endings.
+
+Built for the [make.fun bounty](https://make.fun/bounty/best-point-and-click-game-20261206-2000).
 
 ## How to play
 
